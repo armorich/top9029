@@ -1,8 +1,10 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
-import { Search, ShoppingBag, Car, User, CheckCircle2 } from 'lucide-react';
+import { Search, ShoppingBag, User, LogOut, CheckCircle2 } from 'lucide-react';
+import AuthModal from './components/AuthModal';
+import GarageSection from './components/GarageSection';
+import ManagementPanel from './components/ManagementPanel';
 
-// Адрес бэкенда (локально у кента; позже заменим на публичный URL или облако)
 const API_URL = 'http://127.0.0.1:8000/api';
 
 const FALLBACK_PARTS = [
@@ -21,47 +23,82 @@ const FALLBACK_PARTS = [
 export default function App() {
   const [parts, setParts] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedCar, setSelectedCar] = useState('');
   const [cartCount, setCartCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [apiConnected, setApiConnected] = useState(false);
 
-  useEffect(() => {
-    const fetchParts = async () => {
-      setLoading(true);
-      try {
-        const params = {};
-        if (searchQuery.trim()) {
-          params.q = searchQuery.trim();
-        }
-        const response = await axios.get(`${API_URL}/parts`, { params });
-        setParts(response.data);
-        setApiConnected(true);
-      } catch (err) {
-        // Если бэкенд не запущен, показываем демо-карточку
-        setParts(FALLBACK_PARTS);
-        setApiConnected(false);
-      } finally {
-        setLoading(false);
-      }
-    };
+  // Состояние авторизации и роли
+  const [token, setToken] = useState(() => localStorage.getItem('token') || '');
+  const [userEmail, setUserEmail] = useState('');
+  const [userRole, setUserRole] = useState('guest');
+  const [authModalOpen, setAuthModalOpen] = useState(false);
 
+  const loadCurrentUser = useCallback(async (currentToken) => {
+    if (!currentToken) {
+      setUserEmail('');
+      setUserRole('guest');
+      return;
+    }
+    try {
+      const res = await axios.get(`${API_URL}/auth/me`, {
+        headers: { Authorization: `Bearer ${currentToken}` },
+      });
+      setUserEmail(res.data.email);
+      setUserRole(res.data.role);
+    } catch {
+      localStorage.removeItem('token');
+      setToken('');
+      setUserEmail('');
+      setUserRole('guest');
+    }
+  }, []);
+
+  useEffect(() => {
+    loadCurrentUser(token);
+  }, [token, loadCurrentUser]);
+
+  const fetchParts = useCallback(async () => {
+    setLoading(true);
+    try {
+      const params = {};
+      if (searchQuery.trim()) params.q = searchQuery.trim();
+      if (selectedCar.trim()) params.car = selectedCar.trim();
+
+      const response = await axios.get(`${API_URL}/parts`, { params });
+      setParts(response.data);
+      setApiConnected(true);
+    } catch {
+      setParts(FALLBACK_PARTS);
+      setApiConnected(false);
+    } finally {
+      setLoading(false);
+    }
+  }, [searchQuery, selectedCar]);
+
+  useEffect(() => {
     const timer = setTimeout(fetchParts, 200);
     return () => clearTimeout(timer);
-  }, [searchQuery]);
+  }, [fetchParts]);
+
+  const handleLogout = () => {
+    localStorage.removeItem('token');
+    setToken('');
+    setUserEmail('');
+    setUserRole('guest');
+  };
 
   return (
     <div className="min-h-screen flex flex-col">
-      <header className="sticky top-0 z-50 bg-white/80 backdrop-blur-md border-b border-gray-200/60">
+      <header className="sticky top-0 z-40 bg-white/80 backdrop-blur-md border-b border-gray-200/60">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
           <div className="flex items-center gap-3">
             <span className="text-xl font-semibold tracking-tight text-apple-text">
               AutoParts<span className="text-apple-blue">.</span>
             </span>
             <span
-              className={`text-[11px] px-2.5 py-0.5 rounded-full font-medium ${
-                apiConnected
-                  ? 'bg-emerald-50 text-emerald-700'
-                  : 'bg-amber-50 text-amber-700'
+              className={`hidden sm:inline-block text-[11px] px-2.5 py-0.5 rounded-full font-medium ${
+                apiConnected ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'
               }`}
             >
               {apiConnected ? 'API подключен' : 'Офлайн-режим'}
@@ -70,16 +107,37 @@ export default function App() {
 
           <nav className="hidden md:flex items-center gap-8 text-sm font-medium text-apple-gray">
             <a href="#catalog" className="text-apple-text">Каталог</a>
-            <a href="#garage" className="hover:text-apple-text flex items-center gap-1.5">
-              <Car className="w-4 h-4" /> Мой гараж
-            </a>
-            <a href="#admin" className="hover:text-apple-text">Админ-панель</a>
+            <a href="#garage" className="hover:text-apple-text">Мой гараж</a>
+            {(userRole === 'admin' || userRole === 'warehouse') && (
+              <a href="#admin" className="hover:text-apple-text">
+                {userRole === 'admin' ? 'Админ-панель' : 'Склад'}
+              </a>
+            )}
           </nav>
 
-          <div className="flex items-center gap-3">
-            <button className="p-2 text-apple-text hover:bg-gray-100 rounded-full">
-              <User className="w-5 h-5" />
-            </button>
+          <div className="flex items-center gap-2 sm:gap-3">
+            {token ? (
+              <div className="flex items-center gap-2">
+                <span className="hidden lg:inline text-xs text-apple-gray">
+                  {userEmail} ({userRole})
+                </span>
+                <button
+                  onClick={handleLogout}
+                  className="p-2 text-apple-gray hover:text-apple-text hover:bg-gray-100 rounded-full"
+                  title="Выйти"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={() => setAuthModalOpen(true)}
+                className="flex items-center gap-1.5 text-xs sm:text-sm font-medium bg-apple-bg hover:bg-gray-200/70 text-apple-text px-3.5 py-2 rounded-full transition"
+              >
+                <User className="w-4 h-4" /> Войти
+              </button>
+            )}
+
             <button className="relative p-2 text-apple-text hover:bg-gray-100 rounded-full">
               <ShoppingBag className="w-5 h-5" />
               {cartCount > 0 && (
@@ -93,7 +151,7 @@ export default function App() {
       </header>
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-10">
-        <div className="text-center max-w-2xl mx-auto mb-12">
+        <div id="catalog" className="text-center max-w-2xl mx-auto mb-12">
           <h1 className="text-3xl sm:text-5xl font-semibold tracking-tight text-apple-text mb-4">
             Точный подбор деталей.
           </h1>
@@ -113,11 +171,26 @@ export default function App() {
           </div>
         </div>
 
+        <GarageSection
+          apiUrl={API_URL}
+          token={token}
+          selectedCar={selectedCar}
+          onSelectCar={setSelectedCar}
+          onOpenAuth={() => setAuthModalOpen(true)}
+        />
+
+        <ManagementPanel
+          apiUrl={API_URL}
+          token={token}
+          userRole={userRole}
+          onPartCreated={fetchParts}
+        />
+
         {loading ? (
           <div className="text-center text-apple-gray py-12">Загрузка запчастей...</div>
         ) : parts.length === 0 ? (
           <div className="text-center text-apple-gray py-12">
-            По запросу ничего не найдено. Проверьте артикул или кросс-номер.
+            По заданным параметрам ничего не найдено.
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
@@ -141,7 +214,7 @@ export default function App() {
                   </h3>
 
                   <p className="text-xs text-apple-gray mb-4">
-                    Подходит для: {part.compatibility}
+                    Подходит для: {part.compatibility || 'Универсально'}
                   </p>
 
                   <div className="mb-6">
@@ -181,6 +254,17 @@ export default function App() {
           </div>
         )}
       </main>
+
+      <AuthModal
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        apiUrl={API_URL}
+        onLoginSuccess={(data) => {
+          setToken(data.access_token);
+          setUserEmail(data.email);
+          setUserRole(data.role);
+        }}
+      />
     </div>
   );
 }
