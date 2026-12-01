@@ -1,0 +1,2 @@
+DATABASE_URL=postgresql://postgres:ArmorAamore121121)@localhost:5432/autoparts_db
+SECRET_KEY=my-secret-key-for-mvp-9029
