@@ -11,6 +11,11 @@ class UserRole(str, enum.Enum):
     WAREHOUSE = "warehouse"
     ADMIN = "admin"
 
+class OrderStatus(str, enum.Enum):
+    NEW = "new"             # Новый заказ
+    PACKED = "packed"       # Собран складом
+    COMPLETED = "completed" # Выдан / Закрыт по документам
+
 class User(Base):
     __tablename__ = "users"
 
@@ -21,6 +26,7 @@ class User(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
     garage = relationship("UserGarage", back_populates="owner", cascade="all, delete-orphan")
+    orders = relationship("Order", back_populates="customer")
 
 class UserGarage(Base):
     __tablename__ = "user_garage"
@@ -55,3 +61,30 @@ class PartCross(Base):
     cross_brand = Column(String, nullable=False)
 
     part = relationship("Part", back_populates="crosses")
+
+class Order(Base):
+    __tablename__ = "orders"
+
+    id = Column(Integer, primary_key=True, index=True)
+    doc_number = Column(String, unique=True, index=True, nullable=False) # Номер накладной, напр. УПД-2026-0001
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    customer_email = Column(String, nullable=False)
+    total_amount = Column(Float, nullable=False)
+    status = Column(Enum(OrderStatus), default=OrderStatus.NEW, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    customer = relationship("User", back_populates="orders")
+    items = relationship("OrderItem", back_populates="order", cascade="all, delete-orphan")
+
+class OrderItem(Base):
+    __tablename__ = "order_items"
+
+    id = Column(Integer, primary_key=True, index=True)
+    order_id = Column(Integer, ForeignKey("orders.id"), nullable=False)
+    part_id = Column(Integer, ForeignKey("parts.id"), nullable=False)
+    article = Column(String, nullable=False)
+    name = Column(String, nullable=False)
+    quantity = Column(Integer, nullable=False)
+    price_at_purchase = Column(Float, nullable=False)
+
+    order = relationship("Order", back_populates="items")
