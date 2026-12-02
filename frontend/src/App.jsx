@@ -1,28 +1,55 @@
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   Search, ShoppingBag, User, LogOut, CheckCircle2, Car, Plus, Check,
   BarChart3, Package, FileText, Users, Server, Printer, Cpu, HardDrive,
-  X, Trash2, RotateCcw
+  X, Trash2, RefreshCw
 } from 'lucide-react';
-import { loadDb, saveDb, resetDb } from './data/mockDb';
+import { supabase } from './lib/supabase';
+import {
+  fetchAllStoreData,
+  signInWithEmailPassword,
+  signUpWithEmailPassword,
+  signOutAuthUser,
+  getCurrentAuthSessionUser,
+  createPartInDb,
+  updatePartStockInDb,
+  addGarageCarInDb,
+  updateOrderStatusInDb,
+  updateUserRoleInDb,
+  createOrderWithItemsInDb,
+} from './lib/storeService';
+
+const GUEST_USER = { email: 'Гость (без входа)', role: 'guest' };
 
 export default function App() {
-  const [db, setDb] = useState(() => loadDb());
+  const [db, setDb] = useState({
+    parts: [],
+    users: [],
+    garage: [],
+    orders: [],
+  });
+  const [loading, setLoading] = useState(true);
+  const [dbError, setDbError] = useState('');
+  const [requestCount, setRequestCount] = useState(0);
+
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCar, setSelectedCar] = useState('');
 
   // Роли: 'guest' | 'customer' | 'warehouse' | 'admin'
-  const [currentUser, setCurrentUser] = useState({
-    email: 'Гость (без входа)',
-    role: 'guest',
-  });
+  const [currentUser, setCurrentUser] = useState(GUEST_USER);
 
-  // Корзина и модальные окна
+  // Корзина и модальное окно авторизации
   const [cart, setCart] = useState([]);
   const [cartOpen, setCartOpen] = useState(false);
   const [createdDoc, setCreatedDoc] = useState(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [loginEmail, setLoginEmail] = useState('');
+  const [authMode, setAuthMode] = useState('login'); // 'login' | 'register'
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [authNotice, setAuthNotice] = useState('');
+  const [authLoading, setAuthLoading] = useState(false);
+  const [submittingOrder, setSubmittingOrder] = useState(false);
 
   // Вкладки CRM / Склада
   const [activeTab, setActiveTab] = useState('dashboard');
@@ -46,45 +73,91 @@ export default function App() {
   const [dailyVisitors, setDailyVisitors] = useState(1500);
   const [catalogSize, setCatalogSize] = useState(5000);
 
-  const updateStore = useCallback((updater) => {
-    setDb((prev) => {
-      const next = typeof updater === 'function' ? updater(prev) : updater;
-      next.metrics.total_requests += 1;
-      saveDb(next);
-      return next;
-    });
+  const syncSessionUser = useCallback(async () => {
+    try {
+      const sessionUser = await getCurrentAuthSessionUser();
+      if (sessionUser) {
+        setCurrentUser(sessionUser);
+        if (sessionUser.role === 'warehouse') setActiveTab('warehouse');
+        if (sessionUser.role === 'admin') setActiveTab('dashboard');
+      } else {
+        setCurrentUser(GUEST_USER);
+      }
+    } catch {
+      setCurrentUser(GUEST_USER);
+    }
   }, []);
 
-  const switchRoleQuick = (role) => {
-    const presetUsers = {
-      guest: { email: 'Гость (без входа)', role: 'guest' },
-      customer: { email: 'client@autoparts.demo', role: 'customer' },
-      warehouse: { email: 'sklad@autoparts.demo', role: 'warehouse' },
-      admin: { email: 'admin@autoparts.demo', role: 'admin' },
+  const loadFromSupabase = useCallback(async () => {
+    setLoading(true);
+    setDbError('');
+    try {
+      const [fresh] = await Promise.all([fetchAllStoreData(), syncSessionUser()]);
+      setDb(fresh);
+      setRequestCount((c) => c + 1);
+    } catch (err) {
+      setDbError(err?.message || 'Ошибка подключения к Supabase');
+    } finally {
+      setLoading(false);
+    }
+  }, [syncSessionUser]);
+
+  useEffect(() => {
+    loadFromSupabase();
+    if (!supabase) return;
+
+    const { data: listener } = supabase.auth.onAuthStateChange(() => {
+      syncSessionUser();
+    });
+
+    return () => {
+      listener?.subscription?.unsubscribe();
     };
-    setCurrentUser(presetUsers[role]);
-    if (role === 'warehouse') setActiveTab('warehouse');
-    if (role === 'admin') setActiveTab('dashboard');
+  }, [loadFromSupabase, syncSessionUser]);
+
+  const handleAuthSubmit = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthNotice('');
+    setAuthLoading(true);
+
+    try {
+      if (authMode === 'login') {
+        const loggedUser = await signInWithEmailPassword(authEmail, authPassword);
+        setCurrentUser(loggedUser);
+        if (loggedUser.role === 'warehouse') setActiveTab('warehouse');
+        if (loggedUser.role === 'admin') setActiveTab('dashboard');
+        setAuthEmail('');
+        setAuthPassword('');
+        setAuthModalOpen(false);
+        await loadFromSupabase();
+      } else {
+        const registered = await signUpWithEmailPassword(authEmail, authPassword);
+        setAuthEmail('');
+        setAuthPassword('');
+        if (registered.needsEmailConfirmation) {
+          setAuthNotice(
+            'Аккаунт создан. Если в Supabase включено подтверждение почты, подтвердите её по ссылке из письма, затем войдите.'
+          );
+        } else {
+          setCurrentUser({ id: registered.id, email: registered.email, role: registered.role });
+          setAuthModalOpen(false);
+          await loadFromSupabase();
+        }
+      }
+    } catch (err) {
+      setAuthError(err?.message || 'Ошибка авторизации');
+    } finally {
+      setAuthLoading(false);
+    }
   };
 
-  const handleEmailLogin = (e) => {
-    e.preventDefault();
-    const cleanEmail = loginEmail.trim().toLowerCase();
-    if (!cleanEmail) return;
-
-    let found = db.users.find((u) => u.email.toLowerCase() === cleanEmail);
-    if (!found) {
-      found = {
-        id: `u-${Date.now()}`,
-        email: cleanEmail,
-        role: 'customer',
-        created_at: new Date().toLocaleDateString('ru-RU'),
-      };
-      updateStore((prev) => ({ ...prev, users: [found, ...prev.users] }));
-    }
-    setCurrentUser({ email: found.email, role: found.role });
-    setLoginEmail('');
-    setAuthModalOpen(false);
+  const handleLogout = async () => {
+    try {
+      await signOutAuthUser();
+    } catch {}
+    setCurrentUser(GUEST_USER);
+    setActiveTab('warehouse');
   };
 
   // Фильтрация товаров по артикулу, кросс-номеру и выбранному авто
@@ -130,109 +203,144 @@ export default function App() {
     }
   };
 
-  const handleCheckout = () => {
-    if (cart.length === 0) return;
-    const total = cart.reduce((sum, i) => sum + i.price * i.quantity, 0);
-    const nextNum = db.orders.length + 1;
-    const docNumber = `УПД-2026-${String(nextNum).padStart(4, '0')}`;
+  const handleCheckout = async () => {
+    if (cart.length === 0 || submittingOrder) return;
+    setSubmittingOrder(true);
+    setDbError('');
+    try {
+      const total = cart.reduce((sum, i) => sum + i.price * i.quantity, 0);
+      const nextNum = db.orders.length + 1;
+      const docNumber = `УПД-2026-${String(nextNum).padStart(4, '0')}-${Math.floor(10 + Math.random() * 89)}`;
 
-    const newOrder = {
-      id: Date.now(),
-      doc_number: docNumber,
-      customer_email: currentUser.role === 'guest' ? 'guest@autoparts.demo' : currentUser.email,
-      total_amount: total,
-      status: 'new',
-      created_at: new Date().toLocaleString('ru-RU').slice(0, 16),
-      items: cart.map((i) => ({
+      const updatedParts = db.parts.map((p) => {
+        const bought = cart.find((c) => c.id === p.id);
+        return bought ? { ...p, stock: Math.max(0, p.stock - bought.quantity) } : p;
+      });
+
+      const items = cart.map((i) => ({
         article: i.article,
         name: i.name,
         quantity: i.quantity,
         price: i.price,
-      })),
-    };
+      }));
 
-    updateStore((prev) => {
-      const updatedParts = prev.parts.map((p) => {
-        const bought = cart.find((c) => c.id === p.id);
-        return bought ? { ...p, stock: Math.max(0, p.stock - bought.quantity) } : p;
+      const newOrder = await createOrderWithItemsInDb({
+        docNumber,
+        customerEmail: currentUser.role === 'guest' ? 'guest@autoparts.demo' : currentUser.email,
+        totalAmount: total,
+        items,
+        updatedParts: updatedParts.filter((p) => cart.some((c) => c.id === p.id)),
       });
-      return {
+
+      setDb((prev) => ({
         ...prev,
         parts: updatedParts,
         orders: [newOrder, ...prev.orders],
-      };
-    });
-
-    setCreatedDoc(newOrder);
-    setCart([]);
+      }));
+      setRequestCount((c) => c + 1);
+      setCreatedDoc(newOrder);
+      setCart([]);
+    } catch (err) {
+      setDbError(err?.message || 'Ошибка при оформлении заказа');
+    } finally {
+      setSubmittingOrder(false);
+    }
   };
 
   // Гараж
-  const handleAddCar = (e) => {
+  const handleAddCar = async (e) => {
     e.preventDefault();
     if (!carBrand.trim() || !carModel.trim()) return;
-    const newCar = {
-      id: Date.now(),
-      brand: carBrand.trim(),
-      model: carModel.trim(),
-      year: Number(carYear) || 2020,
-    };
-    updateStore((prev) => ({ ...prev, garage: [...prev.garage, newCar] }));
-    setCarBrand('');
-    setCarModel('');
+    try {
+      const created = await addGarageCarInDb({
+        brand: carBrand.trim(),
+        model: carModel.trim(),
+        year: Number(carYear) || 2020,
+      });
+      setDb((prev) => ({ ...prev, garage: [...prev.garage, created] }));
+      setRequestCount((c) => c + 1);
+      setCarBrand('');
+      setCarModel('');
+    } catch (err) {
+      setDbError(err?.message || 'Ошибка при добавлении авто');
+    }
   };
 
   // Склад и CRM
-  const handleCreatePart = (e) => {
+  const handleCreatePart = async (e) => {
     e.preventDefault();
-    const crosses = crossesText.split(',').map((s) => s.trim()).filter(Boolean);
-    const newPart = {
-      id: Date.now(),
-      article: article.trim(),
-      brand: brand.trim(),
-      name: name.trim(),
-      price: Number(price) || 0,
-      stock: Number(stock) || 0,
-      compatibility: compatibility.trim() || 'Универсально',
-      crosses,
-    };
-    updateStore((prev) => ({ ...prev, parts: [newPart, ...prev.parts] }));
-    setFeedback(`Товар ${newPart.article} добавлен в каталог`);
-    setArticle('');
-    setBrand('');
-    setName('');
-    setPrice('');
-    setCompatibility('');
-    setCrossesText('');
+    setFeedback('');
+    try {
+      const crosses = crossesText.split(',').map((s) => s.trim()).filter(Boolean);
+      const created = await createPartInDb({
+        article: article.trim(),
+        brand: brand.trim(),
+        name: name.trim(),
+        price: Number(price) || 0,
+        stock: Number(stock) || 0,
+        compatibility: compatibility.trim() || 'Универсально',
+        crosses,
+      });
+      setDb((prev) => ({ ...prev, parts: [created, ...prev.parts] }));
+      setRequestCount((c) => c + 1);
+      setFeedback(`Товар ${created.article} сохранён в Supabase`);
+      setArticle('');
+      setBrand('');
+      setName('');
+      setPrice('');
+      setCompatibility('');
+      setCrossesText('');
+    } catch (err) {
+      setFeedback(`Ошибка: ${err?.message || 'не удалось добавить позицию'}`);
+    }
   };
 
-  const handleUpdateStock = (partId, delta) => {
-    updateStore((prev) => ({
-      ...prev,
-      parts: prev.parts.map((p) =>
-        p.id === partId ? { ...p, stock: Math.max(0, p.stock + delta) } : p
-      ),
-    }));
+  const handleUpdateStock = async (partId, delta) => {
+    const target = db.parts.find((p) => p.id === partId);
+    if (!target) return;
+    const nextStock = Math.max(0, target.stock + delta);
+    try {
+      await updatePartStockInDb(partId, nextStock);
+      setDb((prev) => ({
+        ...prev,
+        parts: prev.parts.map((p) => (p.id === partId ? { ...p, stock: nextStock } : p)),
+      }));
+      setRequestCount((c) => c + 1);
+    } catch (err) {
+      setDbError(err?.message || 'Не удалось обновить остаток');
+    }
   };
 
-  const handleOrderStatus = (orderId, status) => {
-    updateStore((prev) => ({
-      ...prev,
-      orders: prev.orders.map((o) => (o.id === orderId ? { ...o, status } : o)),
-    }));
+  const handleOrderStatus = async (orderId, status) => {
+    try {
+      await updateOrderStatusInDb(orderId, status);
+      setDb((prev) => ({
+        ...prev,
+        orders: prev.orders.map((o) => (o.id === orderId ? { ...o, status } : o)),
+      }));
+      setRequestCount((c) => c + 1);
+    } catch (err) {
+      setDbError(err?.message || 'Не удалось обновить статус заказа');
+    }
   };
 
-  const handleUserRoleChange = (userId, role) => {
-    updateStore((prev) => ({
-      ...prev,
-      users: prev.users.map((u) => (u.id === userId ? { ...u, role } : u)),
-    }));
+  const handleUserRoleChange = async (userId, role) => {
+    try {
+      await updateUserRoleInDb(userId, role);
+      setDb((prev) => ({
+        ...prev,
+        users: prev.users.map((u) => (u.id === userId ? { ...u, role } : u)),
+      }));
+      setRequestCount((c) => c + 1);
+    } catch (err) {
+      setDbError(err?.message || 'Не удалось изменить роль пользователя');
+    }
   };
 
   const handlePrintInvoice = (order) => {
     const win = window.open('', '_blank', 'width=800,height=600');
     if (!win) return;
-    const rows = order.items
+    const rows = (order.items || [])
       .map(
         (i, idx) =>
           `<tr><td>${idx + 1}</td><td>${i.article}</td><td>${i.name}</td><td>${i.quantity} шт.</td><td>${i.price} ₽</td><td>${i.price * i.quantity} ₽</td></tr>`
@@ -314,8 +422,16 @@ export default function App() {
             <span className="text-xl font-semibold tracking-tight text-apple-text">
               AutoParts<span className="text-apple-blue">.</span>
             </span>
-            <span className="hidden sm:inline-block text-[11px] px-2.5 py-0.5 rounded-full font-medium bg-blue-50 text-apple-blue">
-              GitHub Pages Live DB
+            <span
+              className={`hidden sm:inline-block text-[11px] px-2.5 py-0.5 rounded-full font-medium ${
+                dbError
+                  ? 'bg-red-50 text-red-600'
+                  : loading
+                  ? 'bg-amber-50 text-amber-700'
+                  : 'bg-emerald-50 text-emerald-700'
+              }`}
+            >
+              {dbError ? 'Ошибка БД' : loading ? 'Синхронизация...' : 'Supabase PostgreSQL'}
             </span>
           </div>
 
@@ -330,22 +446,34 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2 sm:gap-3">
+            <button
+              onClick={loadFromSupabase}
+              className="p-2 text-apple-gray hover:text-apple-text hover:bg-gray-100 rounded-full"
+              title="Обновить данные из Supabase"
+            >
+              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            </button>
+
             {currentUser.role !== 'guest' ? (
               <div className="flex items-center gap-2">
                 <span className="hidden lg:inline text-xs text-apple-gray">
                   {currentUser.email} · <strong className="text-apple-text uppercase">{currentUser.role}</strong>
                 </span>
                 <button
-                  onClick={() => switchRoleQuick('guest')}
+                  onClick={handleLogout}
                   className="p-2 text-apple-gray hover:text-apple-text hover:bg-gray-100 rounded-full"
-                  title="Выйти в гостевой режим"
+                  title="Выйти из аккаунта"
                 >
                   <LogOut className="w-4 h-4" />
                 </button>
               </div>
             ) : (
               <button
-                onClick={() => setAuthModalOpen(true)}
+                onClick={() => {
+                  setAuthError('');
+                  setAuthNotice('');
+                  setAuthModalOpen(true);
+                }}
                 className="flex items-center gap-1.5 text-xs sm:text-sm font-medium bg-apple-bg hover:bg-gray-200/70 text-apple-text px-3.5 py-2 rounded-full transition"
               >
                 <User className="w-4 h-4" /> Войти
@@ -371,32 +499,17 @@ export default function App() {
       </header>
 
       <main className="relative z-10 flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        {/* Быстрый переключатель ролей для удобной проверки всех прав доступа */}
-        <div className="mb-8 p-3 rounded-2xl bg-white/85 backdrop-blur-sm border border-gray-200/70 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <span className="text-apple-gray font-medium">
-            Режим просмотра (RBAC): <strong className="text-apple-text uppercase">{currentUser.role}</strong>
-          </span>
-          <div className="flex flex-wrap gap-1.5">
-            {[
-              { id: 'guest', label: 'Гость' },
-              { id: 'customer', label: 'Клиент (ЛК)' },
-              { id: 'warehouse', label: 'Склад' },
-              { id: 'admin', label: 'Админ (CRM)' },
-            ].map((r) => (
-              <button
-                key={r.id}
-                onClick={() => switchRoleQuick(r.id)}
-                className={`px-3 py-1 rounded-full font-medium transition ${
-                  currentUser.role === r.id
-                    ? 'bg-apple-blue text-white'
-                    : 'bg-apple-bg text-apple-text hover:bg-gray-200'
-                }`}
-              >
-                {r.label}
-              </button>
-            ))}
+        {dbError && (
+          <div className="mb-6 p-4 rounded-2xl bg-red-50 border border-red-200 text-red-700 text-xs flex items-center justify-between gap-3">
+            <span>{dbError}</span>
+            <button
+              onClick={loadFromSupabase}
+              className="px-3 py-1.5 rounded-full bg-red-600 text-white font-medium shrink-0"
+            >
+              Повторить
+            </button>
           </div>
-        </div>
+        )}
 
         {/* Поиск по артикулу и кросс-номеру */}
         <div id="catalog" className="text-center max-w-2xl mx-auto mb-10 animate-fade-up">
@@ -467,7 +580,7 @@ export default function App() {
                         activeTab === 'crm' ? 'bg-white text-apple-text shadow-sm' : 'text-apple-gray'
                       }`}
                     >
-                      <Users className="w-3.5 h-3.5" /> Пользователи
+                      <Users className="w-3.5 h-3.5" /> Пользователи ({db.users.length})
                     </button>
                     <button
                       onClick={() => setActiveTab('vps')}
@@ -484,7 +597,7 @@ export default function App() {
 
             {activeTab === 'dashboard' && isAdmin && (
               <div className="pt-6">
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                   <div className="p-5 rounded-2xl bg-apple-bg">
                     <div className="text-xs text-apple-gray mb-1">Выручка по документам</div>
                     <div className="text-2xl font-semibold text-apple-text">{revenue.toLocaleString('ru-RU')} ₽</div>
@@ -503,18 +616,9 @@ export default function App() {
                   <div className="p-5 rounded-2xl bg-apple-bg">
                     <div className="text-xs text-apple-gray mb-1">Пользователей в CRM</div>
                     <div className="text-2xl font-semibold text-apple-text">{db.users.length}</div>
-                    <div className="text-[11px] text-apple-blue mt-1">RBAC активен</div>
+                    <div className="text-[11px] text-apple-blue mt-1">Supabase Auth + RBAC</div>
                   </div>
                 </div>
-                <button
-                  onClick={() => {
-                    setDb(resetDb());
-                    setCart([]);
-                  }}
-                  className="inline-flex items-center gap-1.5 text-xs text-apple-gray hover:text-apple-text mt-2"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" /> Сбросить демо-базу к исходному состоянию
-                </button>
               </div>
             )}
 
@@ -551,7 +655,7 @@ export default function App() {
                         <tr key={p.id}>
                           <td className="py-3 font-mono text-xs text-apple-blue">{p.article}</td>
                           <td className="py-3">{p.brand} — {p.name}</td>
-                          <td className="py-3 font-medium">{p.price.toLocaleString('ru-RU')} ₽</td>
+                          <td className="py-3 font-medium">{Number(p.price).toLocaleString('ru-RU')} ₽</td>
                           <td className="py-3">
                             <div className="flex items-center gap-2">
                               <button onClick={() => handleUpdateStock(p.id, -1)} className="w-7 h-7 rounded-full bg-apple-bg font-semibold">-</button>
@@ -586,7 +690,7 @@ export default function App() {
                         <td className="py-3 font-mono text-xs font-semibold">{o.doc_number}</td>
                         <td className="py-3 text-xs text-apple-gray">{o.created_at}</td>
                         <td className="py-3 text-xs">{o.customer_email}</td>
-                        <td className="py-3 font-semibold">{o.total_amount.toLocaleString('ru-RU')} ₽</td>
+                        <td className="py-3 font-semibold">{Number(o.total_amount).toLocaleString('ru-RU')} ₽</td>
                         <td className="py-3">
                           <select
                             value={o.status}
@@ -596,6 +700,7 @@ export default function App() {
                             <option value="new">Новый</option>
                             <option value="packed">Собран</option>
                             <option value="completed">Выдан</option>
+                            <option value="cancelled">Отменён</option>
                           </select>
                         </td>
                         <td className="py-3 text-right">
@@ -650,16 +755,16 @@ export default function App() {
               <div className="pt-6 space-y-6">
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
                   <div className="p-4 rounded-2xl bg-apple-bg">
-                    <div className="text-[11px] text-apple-gray">Запросов к системе</div>
-                    <div className="text-xl font-semibold mt-1">{db.metrics.total_requests}</div>
+                    <div className="text-[11px] text-apple-gray">Запросов за сессию</div>
+                    <div className="text-xl font-semibold mt-1">{requestCount}</div>
                   </div>
                   <div className="p-4 rounded-2xl bg-apple-bg">
-                    <div className="text-[11px] text-apple-gray">Сессий сегодня</div>
-                    <div className="text-xl font-semibold mt-1">{db.metrics.unique_visitors}</div>
+                    <div className="text-[11px] text-apple-gray">База данных</div>
+                    <div className="text-xl font-semibold mt-1">Supabase Cloud</div>
                   </div>
                   <div className="p-4 rounded-2xl bg-apple-bg">
-                    <div className="text-[11px] text-apple-gray">Задержка ответа</div>
-                    <div className="text-xl font-semibold text-emerald-600 mt-1">{db.metrics.avg_response_ms} мс</div>
+                    <div className="text-[11px] text-apple-gray">Статус API</div>
+                    <div className="text-xl font-semibold text-emerald-600 mt-1">Online</div>
                   </div>
                   <div className="p-4 rounded-2xl bg-apple-bg">
                     <div className="text-[11px] text-apple-gray">Рекомендуемый тариф</div>
@@ -831,26 +936,85 @@ export default function App() {
         </div>
       </main>
 
-      {/* Модальное окно входа */}
+      {/* Модальное окно входа и регистрации через Supabase Auth */}
       {authModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/30 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl max-w-md w-full p-6 sm:p-8 shadow-xl relative">
             <button onClick={() => setAuthModalOpen(false)} className="absolute top-5 right-5 p-2 text-apple-gray rounded-full hover:bg-gray-100">
               <X className="w-5 h-5" />
             </button>
-            <h2 className="text-2xl font-semibold mb-2">Вход в личный кабинет</h2>
-            <p className="text-xs text-apple-gray mb-5">Введите email для входа или быстро выберите роль в панели выше.</p>
-            <form onSubmit={handleEmailLogin} className="space-y-4">
+
+            <div className="flex gap-2 bg-apple-bg p-1 rounded-2xl mb-5 w-fit">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('login');
+                  setAuthError('');
+                  setAuthNotice('');
+                }}
+                className={`px-4 py-1.5 rounded-xl text-xs font-medium ${
+                  authMode === 'login' ? 'bg-white text-apple-text shadow-sm' : 'text-apple-gray'
+                }`}
+              >
+                Вход
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('register');
+                  setAuthError('');
+                  setAuthNotice('');
+                }}
+                className={`px-4 py-1.5 rounded-xl text-xs font-medium ${
+                  authMode === 'register' ? 'bg-white text-apple-text shadow-sm' : 'text-apple-gray'
+                }`}
+              >
+                Регистрация
+              </button>
+            </div>
+
+            <h2 className="text-2xl font-semibold mb-1">
+              {authMode === 'login' ? 'Вход в аккаунт' : 'Создать аккаунт'}
+            </h2>
+            <p className="text-xs text-apple-gray mb-5">
+              Авторизация через Supabase Auth. Роль подтягивается из базы.
+            </p>
+
+            {authError && (
+              <div className="mb-4 p-3 rounded-xl bg-red-50 text-red-700 text-xs">{authError}</div>
+            )}
+            {authNotice && (
+              <div className="mb-4 p-3 rounded-xl bg-emerald-50 text-emerald-700 text-xs">{authNotice}</div>
+            )}
+
+            <form onSubmit={handleAuthSubmit} className="space-y-3.5">
               <input
                 type="email"
                 required
-                value={loginEmail}
-                onChange={(e) => setLoginEmail(e.target.value)}
-                placeholder="user@example.com"
+                value={authEmail}
+                onChange={(e) => setAuthEmail(e.target.value)}
+                placeholder="email@example.com"
                 className="w-full px-4 py-3 rounded-2xl bg-apple-bg text-sm"
               />
-              <button type="submit" className="w-full bg-apple-blue text-white font-medium py-3 rounded-full">
-                Войти
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                placeholder="Пароль (минимум 6 символов)"
+                className="w-full px-4 py-3 rounded-2xl bg-apple-bg text-sm"
+              />
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full bg-apple-blue hover:bg-apple-blueHover disabled:bg-gray-300 text-white font-medium py-3 rounded-full transition"
+              >
+                {authLoading
+                  ? 'Подождите...'
+                  : authMode === 'login'
+                  ? 'Войти'
+                  : 'Зарегистрироваться'}
               </button>
             </form>
           </div>
@@ -912,8 +1076,12 @@ export default function App() {
                   <span className="text-sm text-apple-gray">Итого:</span>
                   <span className="text-2xl font-semibold">{cartTotal.toLocaleString('ru-RU')} ₽</span>
                 </div>
-                <button onClick={handleCheckout} className="w-full bg-apple-blue hover:bg-apple-blueHover text-white font-medium py-3.5 rounded-full transition">
-                  Оформить заказ и накладную
+                <button
+                  onClick={handleCheckout}
+                  disabled={submittingOrder}
+                  className="w-full bg-apple-blue hover:bg-apple-blueHover disabled:bg-gray-300 text-white font-medium py-3.5 rounded-full transition"
+                >
+                  {submittingOrder ? 'Сохраняем заказ...' : 'Оформить заказ и накладную'}
                 </button>
               </div>
             )}
